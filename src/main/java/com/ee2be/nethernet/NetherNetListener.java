@@ -45,6 +45,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
 /**
@@ -60,6 +61,8 @@ public final class NetherNetListener {
 
     private final ProxyConfig config;
     private final Consumer<BedrockServerSession> sessionConsumer;
+    private final Consumer<SignalingState> stateListener;
+    private final BiFunction<String, NetherNetXboxRpcSignaling.TokenSupplier, NetherNetXboxRpcSignaling> signalingFactory;
     private final ChannelGroup playerChannels = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
 
     private ConnectionIdStore.Identity connectionIdentity;
@@ -74,8 +77,19 @@ public final class NetherNetListener {
     private volatile boolean running;
 
     public NetherNetListener(ProxyConfig config, Consumer<BedrockServerSession> sessionConsumer) {
+        this(config, sessionConsumer, null, NetherNetXboxRpcSignaling::new);
+    }
+
+    public NetherNetListener(
+            ProxyConfig config,
+            Consumer<BedrockServerSession> sessionConsumer,
+            Consumer<SignalingState> stateListener,
+            BiFunction<String, NetherNetXboxRpcSignaling.TokenSupplier, NetherNetXboxRpcSignaling> signalingFactory
+    ) {
         this.config = config;
         this.sessionConsumer = sessionConsumer;
+        this.stateListener = stateListener;
+        this.signalingFactory = (signalingFactory != null) ? signalingFactory : NetherNetXboxRpcSignaling::new;
     }
 
     public synchronized void start() throws Exception {
@@ -151,7 +165,7 @@ public final class NetherNetListener {
         log.info("[NetherNet] Authenticating with PlayFab for Microsoft signaling...");
         String mcToken = tokenManager.authenticate();
         this.signalingTokens = new XboxSignalingTokens(tokenManager);
-        this.xboxSignaling = new NetherNetXboxRpcSignaling(connectionIdentity.connectionId(), signalingTokens);
+        this.xboxSignaling = signalingFactory.apply(connectionIdentity.connectionId(), signalingTokens);
         this.xboxSignaling.addHealthListener(this::onSignalingHealth);
         this.endpointChannel.addSource(xboxSignaling);
 
@@ -206,6 +220,13 @@ public final class NetherNetListener {
         } else if (state == SignalingState.CLOSED) {
             log.info("[NetherNet] Signaling CLOSED");
         }
+        if (stateListener != null) {
+            stateListener.accept(state);
+        }
+    }
+
+    public boolean isRunning() {
+        return running;
     }
 
     public String getFullConnectionId() {

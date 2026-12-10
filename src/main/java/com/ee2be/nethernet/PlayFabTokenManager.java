@@ -9,21 +9,17 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.io.InterruptedIOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.math.BigDecimal;
+import java.net.HttpURLConnection;
+import java.net.Proxy;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.Base64;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 /**
  * Acquires and caches an anonymous PlayFab {@code MCToken} for Microsoft's
@@ -40,10 +36,14 @@ public final class PlayFabTokenManager {
     private static final String TITLE_ID = "6955F";
     private static final String CLIENT_USER_AGENT = "libhttpclient/1.0.0.0";
     private static final String GAME_VERSION = "1.21.133";
-    private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(15);
+    private static final int HTTP_TIMEOUT_MS = 15_000;
     private static final long TOKEN_EXPIRY_MARGIN_MILLIS = 10 * 60 * 1000L;
 
-    private static HttpClient http;
+    private static volatile Supplier<Proxy> proxySupplier = () -> Proxy.NO_PROXY;
+
+    public static void setProxySupplier(Supplier<Proxy> supplier) {
+        proxySupplier = (supplier != null) ? supplier : () -> Proxy.NO_PROXY;
+    }
 
     private final String customId;
     private final String deviceId;
@@ -213,43 +213,27 @@ public final class PlayFabTokenManager {
         }
     }
 
-    private static synchronized HttpClient http() {
-        if (http == null) {
-            http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
-        }
-        return http;
-    }
-
     private static JsonObject postJson(String url, String jsonBody) throws IOException {
-        URI uri = URI.create(url);
-        HttpRequest request = HttpRequest.newBuilder(uri)
-                .header("Content-Type", "application/json")
-                .header("User-Agent", CLIENT_USER_AGENT)
-                .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
-                .build();
-
-        CompletableFuture<HttpResponse<String>> pending =
-                http().sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        HttpResponse<String> response;
-        try {
-            response = pending.get(HTTP_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        } catch (TimeoutException e) {
-            pending.cancel(true);
-            throw new IOException("Timed out waiting for " + uri.getHost());
-        } catch (ExecutionException e) {
-            throw (e.getCause() instanceof IOException io) ? io : new IOException(e.getCause());
-        } catch (InterruptedException e) {
-            pending.cancel(true);
-            Thread.currentThread().interrupt();
-            InterruptedIOException io = new InterruptedIOException("Interrupted while contacting " + url);
-            io.initCause(e);
-            throw io;
+        Proxy proxy = proxySupplier.get();
+        HttpURLConnection conn = (HttpURLConnection) URI.create(url).toURL().openConnection(
+                proxy != null ? proxy : Proxy.NO_PROXY);
+        conn.setRequestMethod("POST");
+        conn.setDoOutput(true);
+        conn.setConnectTimeout(HTTP_TIMEOUT_MS);
+        conn.setReadTimeout(HTTP_TIMEOUT_MS);
+        conn.setRequestProperty("Content-Type", "application/json");
+        conn.setRequestProperty("User-Agent", CLIENT_USER_AGENT);
+        try (OutputStream out = conn.getOutputStream()) {
+            out.write(jsonBody.getBytes(StandardCharsets.UTF_8));
         }
-
-        if (response.statusCode() / 100 != 2) {
-            throw new HttpStatusException(response.statusCode(), response.body());
+        int status = conn.getResponseCode();
+        InputStream stream = (status >= 200 && status < 300) ? conn.getInputStream() : conn.getErrorStream();
+        String body = stream != null ? new String(stream.readAllBytes(), StandardCharsets.UTF_8) : "";
+        conn.disconnect();
+        if (status / 100 != 2) {
+            throw new HttpStatusException(status, body);
         }
-        return JsonParser.parseString(response.body()).getAsJsonObject();
+        return JsonParser.parseString(body).getAsJsonObject();
     }
 
     private static final class HttpStatusException extends IOException {

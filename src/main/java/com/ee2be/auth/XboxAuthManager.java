@@ -5,6 +5,8 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import net.lenni0451.commons.httpclient.HttpClient;
+import net.lenni0451.commons.httpclient.executor.ExecutorType;
+import net.lenni0451.commons.httpclient.proxy.ProxyHandler;
 import net.raphimc.minecraftauth.MinecraftAuth;
 import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
 import net.raphimc.minecraftauth.bedrock.model.MinecraftCertificateChain;
@@ -32,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Consumer;
 
 /**
  * Manages Microsoft / Xbox Live authentication for connecting to online-mode
@@ -60,7 +63,12 @@ public final class XboxAuthManager {
 
     public XboxAuthManager(Path cacheFile) {
         this.cacheFile = cacheFile;
-        this.httpClient = MinecraftAuth.createHttpClient("EE2BE-CLI/1.0");
+        this.httpClient = MinecraftAuth.createHttpClient("EE2BE-CLI/1.0")
+                .setExecutor(ExecutorType.URL_CONNECTION::makeExecutor);
+    }
+
+    public void setProxyHandler(ProxyHandler proxyHandler) {
+        this.httpClient.setProxyHandler(proxyHandler != null ? proxyHandler : new ProxyHandler());
     }
 
     public synchronized boolean loadCached() {
@@ -90,9 +98,12 @@ public final class XboxAuthManager {
     }
 
     public synchronized void loginInteractive() throws Exception {
-        java.util.function.Consumer<MsaDeviceCode> prompt = this::printDeviceCodePrompt;
+        loginInteractive(this::printDeviceCodePrompt);
+    }
+
+    public synchronized void loginInteractive(Consumer<MsaDeviceCode> deviceCodeConsumer) throws Exception {
         BedrockAuthManager manager = BedrockAuthManager.create(httpClient, DEFAULT_GAME_VERSION)
-                .login(DeviceCodeMsaAuthService::new, prompt);
+                .login(DeviceCodeMsaAuthService::new, deviceCodeConsumer);
         manager.getChangeListeners().add(() -> saveCache(manager));
 
         MinecraftMultiplayerToken mp = manager.getMinecraftMultiplayerToken().getUpToDate();
@@ -146,6 +157,10 @@ public final class XboxAuthManager {
 
     public String getDisplayName() {
         return cachedDisplayName;
+    }
+
+    public String getXuid() {
+        return cachedXuid;
     }
 
     public UpstreamCredentials buildOnlineCredentials(int upstreamProtocolVersion) throws Exception {
